@@ -117,6 +117,14 @@ public final class CoordinatorClientSmoke {
                 !transferSent.await(2, TimeUnit.SECONDS) || sends.get() != 1) {
             throw new AssertionError("holder position or guarded connect path failed");
         }
+        Thread.sleep(5100);
+        wrapped.connect(null);
+        if (sends.get() != 1) throw new AssertionError("queue retry sent a duplicate transfer before the first handoff completed");
+        Thread.sleep(5100);
+        wrapped.connect(null);
+        if (sends.get() != 2) throw new AssertionError("a queued player could not retry after the transfer timeout");
+        wrapped.connect(null);
+        if (sends.get() != 2) throw new AssertionError("an immediate queue retry sent a duplicate transfer");
 
         UUID secondId = UUID.fromString("50000000-0000-0000-0000-000000000002");
         QueuePlayer secondLocal = (QueuePlayer) Proxy.newProxyInstance(QueuePlayer.class.getClassLoader(),
@@ -158,7 +166,7 @@ public final class CoordinatorClientSmoke {
         QueuePlayer held = unavailableHolder.findPlayer(id);
         if (held == null) throw new AssertionError("local arrival was lost while the coordinator was unavailable");
         held.connect(null);
-        if (sends.get() != 1) throw new AssertionError("a coordinator outage allowed a queue admission");
+        if (sends.get() != 2) throw new AssertionError("a coordinator outage allowed a queue admission");
         unavailableContext.close();
         System.out.println("Java HMAC client, shared FIFO, stable AJQueue wrappers, login transfer grace, fail-closed outage handling, and guarded admission passed.");
     }
