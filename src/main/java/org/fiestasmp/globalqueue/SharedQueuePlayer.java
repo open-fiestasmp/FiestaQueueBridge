@@ -8,18 +8,18 @@ import us.ajg0702.queue.common.players.QueuePlayerImpl;
 
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /** AJQueue view for a globally ordered entry. All sends must win the coordinator's atomic head claim. */
 final class SharedQueuePlayer extends QueuePlayerImpl {
+    private static final long TRANSFER_RETRY_DELAY_MILLIS = 10_000;
+
     private final QueueContext context;
     private final QueueServer queueServer;
     private volatile EntryPosition position;
     private boolean initialized;
     private long offlineSinceMillis;
-    private final AtomicBoolean transferScheduled = new AtomicBoolean();
-    private final AtomicLong transferGeneration = new AtomicLong();
+    private boolean transferPending;
+    private long transferGeneration;
 
     SharedQueuePlayer(QueueContext context, QueueServer queueServer, QueueContext.QueueEntry entry, int index) {
         super(UUID.fromString(entry.uuid), entry.name, queueServer, entry.priority, entry.maxOfflineSeconds, entry.type);
@@ -80,9 +80,42 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
         QueuePlayer player = delegate();
         if (player instanceof QueuePlayerImpl implementation) implementation.setLeaveTime(leaveTime);
     }
-    void cancelPendingTransfer() {
-        transferGeneration.incrementAndGet();
-        transferScheduled.set(false);
+    synchronized void cancelPendingTransfer() {
+        transferGeneration++;
+        transferPending = false;
+    }
+    private synchronized long beginTransfer() {
+        if (transferPending) return -1L;
+        transferPending = true;
+        return ++transferGeneration;
+    }
+    private synchronized boolean isCurrentTransfer(long generation) {
+        return transferPending && transferGeneration == generation;
+    }
+    private synchronized void clearTransfer(long generation) {
+        if (transferPending && transferGeneration == generation) transferPending = false;
+    }
+    private void scheduleTransferRetry(long generation) {
+        try {
+            context.scheduleTransfer(() -> clearTransfer(generation), TRANSFER_RETRY_DELAY_MILLIS);
+        } catch (RejectedExecutionException e) {
+            clearTransfer(generation);
+        }
+    }
+    private synchronized boolean requestTransfer(long generation, QueuePlayer expected, AdaptedServer server) {
+        if (!transferPending || transferGeneration != generation) return false;
+        QueuePlayer current = delegate();
+        var online = current == null ? null : current.getPlayer();
+        if (current != expected || online == null || !online.isConnected()) {
+            transferPending = false;
+            return false;
+        }
+        try {
+            current.connect(server);
+        } finally {
+            scheduleTransferRetry(generation);
+        }
+        return true;
     }
     @Override public int getMaxOfflineTime() {
         QueuePlayer player = delegate();
@@ -103,33 +136,30 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
         QueuePlayer player = delegate();
         var online = player == null ? null : player.getPlayer();
         if (online == null || !online.isConnected()) return;
+        long generation = beginTransfer();
+        if (generation < 0L) return;
         long delayMillis = context.remainingTransferDelayMillis(getUniqueId());
-        if (delayMillis == 0L) {
-            if (context.claim(getUniqueId())) player.connect(server);
+        if (!context.claim(getUniqueId())) {
+            clearTransfer(generation);
             return;
         }
-        if (!transferScheduled.compareAndSet(false, true)) return;
-        long generation = transferGeneration.incrementAndGet();
-        if (!context.claim(getUniqueId())) {
-            if (transferGeneration.get() == generation) transferScheduled.set(false);
+        if (delayMillis == 0L) {
+            requestTransfer(generation, player, server);
             return;
         }
         try {
             context.scheduleTransfer(() -> {
-                try {
-                    if (transferGeneration.get() != generation) return;
-                    QueuePlayer current = delegate();
-                    var currentOnline = current == null ? null : current.getPlayer();
-                    if (current == player && currentOnline != null && currentOnline.isConnected() &&
-                            context.claim(getUniqueId())) {
-                        current.connect(server);
-                    }
-                } finally {
-                    if (transferGeneration.get() == generation) transferScheduled.set(false);
+                if (!isCurrentTransfer(generation)) return;
+                QueuePlayer current = delegate();
+                var currentOnline = current == null ? null : current.getPlayer();
+                if (current == player && currentOnline != null && currentOnline.isConnected() &&
+                        context.claim(getUniqueId())) {
+                    if (requestTransfer(generation, player, server)) return;
                 }
+                clearTransfer(generation);
             }, delayMillis);
         } catch (RejectedExecutionException e) {
-            if (transferGeneration.get() == generation) transferScheduled.set(false);
+            clearTransfer(generation);
         }
     }
 

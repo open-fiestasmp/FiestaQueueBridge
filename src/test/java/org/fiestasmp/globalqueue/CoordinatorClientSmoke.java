@@ -63,7 +63,7 @@ public final class CoordinatorClientSmoke {
         properties.setProperty("nodeId", "oracle");
         properties.setProperty("coordinatorUrl", args[0]);
         properties.setProperty("hmacKeyHex", args[1]);
-        properties.setProperty("transferDelayMillis", "500");
+        properties.setProperty("transferDelayMillis", "1000");
         QueueContext context = QueueContext.create(properties, LoggerFactory.getLogger("FiestaGlobalQueueSmoke"));
         context.refresh();
         GlobalQueueHolder.setContext(context);
@@ -114,9 +114,17 @@ public final class CoordinatorClientSmoke {
         wrapped.connect(null);
         Thread.sleep(100);
         if (sends.get() != 0 || holder.getPosition(wrapped) != 1 ||
-                !transferSent.await(2, TimeUnit.SECONDS) || sends.get() != 1) {
+                !transferSent.await(3, TimeUnit.SECONDS) || sends.get() != 1) {
             throw new AssertionError("holder position or guarded connect path failed");
         }
+        Thread.sleep(5100);
+        wrapped.connect(null);
+        if (sends.get() != 1) throw new AssertionError("queue retry sent a duplicate transfer before the first handoff completed");
+        Thread.sleep(5100);
+        wrapped.connect(null);
+        if (sends.get() != 2) throw new AssertionError("a queued player could not retry after the transfer timeout");
+        wrapped.connect(null);
+        if (sends.get() != 2) throw new AssertionError("an immediate queue retry sent a duplicate transfer");
 
         UUID secondId = UUID.fromString("50000000-0000-0000-0000-000000000002");
         QueuePlayer secondLocal = (QueuePlayer) Proxy.newProxyInstance(QueuePlayer.class.getClassLoader(),
@@ -138,6 +146,39 @@ public final class CoordinatorClientSmoke {
         holder.removePlayer(wrapped);
         holder.removePlayer(holder.findPlayer(secondId));
         if (holder.getTotalQueueSize() != 0) throw new AssertionError("holder failed to remove completed entries");
+
+        UUID removedId = UUID.fromString("50000000-0000-0000-0000-000000000003");
+        AtomicInteger removedSends = new AtomicInteger();
+        AdaptedPlayer removedAdapted = (AdaptedPlayer) Proxy.newProxyInstance(AdaptedPlayer.class.getClassLoader(),
+                new Class<?>[]{AdaptedPlayer.class}, (proxy, method, methodArgs) -> switch (method.getName()) {
+                    case "getUniqueId" -> removedId;
+                    case "getName" -> "RemovedSmoke";
+                    case "isConnected" -> true;
+                    default -> defaultValue(method.getReturnType());
+                });
+        QueuePlayer removedLocal = (QueuePlayer) Proxy.newProxyInstance(QueuePlayer.class.getClassLoader(),
+                new Class<?>[]{QueuePlayer.class}, (proxy, method, methodArgs) -> switch (method.getName()) {
+                    case "getUniqueId" -> removedId;
+                    case "getName" -> "RemovedSmoke";
+                    case "getQueueServer" -> server;
+                    case "getQueueType" -> QueueType.STANDARD;
+                    case "getPriority", "getMaxOfflineTime" -> 0;
+                    case "getPlayer" -> removedAdapted;
+                    case "getInitialServer" -> null;
+                    case "connect" -> { removedSends.incrementAndGet(); yield null; }
+                    default -> defaultValue(method.getReturnType());
+                });
+        holder.addPlayer(removedLocal);
+        context.recordLogin(removedId);
+        QueuePlayer removed = holder.findPlayer(removedId);
+        if (removed == null) throw new AssertionError("new queue entry was missing before its delayed transfer");
+        removed.connect(null);
+        if (removedSends.get() != 0) throw new AssertionError("queue transfer ignored the login grace period");
+        holder.removePlayer(removed);
+        Thread.sleep(1100);
+        if (removedSends.get() != 0 || holder.getTotalQueueSize() != 0) {
+            throw new AssertionError("removing a queued entry did not cancel its delayed transfer");
+        }
         context.close();
 
         int unavailablePort;
@@ -158,9 +199,9 @@ public final class CoordinatorClientSmoke {
         QueuePlayer held = unavailableHolder.findPlayer(id);
         if (held == null) throw new AssertionError("local arrival was lost while the coordinator was unavailable");
         held.connect(null);
-        if (sends.get() != 1) throw new AssertionError("a coordinator outage allowed a queue admission");
+        if (sends.get() != 2) throw new AssertionError("a coordinator outage allowed a queue admission");
         unavailableContext.close();
-        System.out.println("Java HMAC client, shared FIFO, stable AJQueue wrappers, login transfer grace, fail-closed outage handling, and guarded admission passed.");
+        System.out.println("Java HMAC client, shared FIFO, stable AJQueue wrappers, login grace, duplicate suppression and cancellation, fail-closed outage handling, and guarded admission passed.");
     }
 
     private static Object defaultValue(Class<?> type) {

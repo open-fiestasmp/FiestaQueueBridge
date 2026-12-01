@@ -16,6 +16,8 @@ forward. Keep the listener private; do not open its port to the internet.
 - Holds or denies admissions when an expected edge stops reporting healthy.
 - Delays a queue-to-game handoff only when it happens within the configured
   three-second login grace; players who have already waited are sent normally.
+- Suppresses repeat handoffs for ten seconds while a transfer settles, then
+  allows AJQueue to retry if the player remains queued.
 - Stores queue-only PvP events separately from the main server's player data.
 - Keeps queue worlds and their inventories on the queue backend.
 
