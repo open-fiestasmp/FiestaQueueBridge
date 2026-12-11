@@ -16,10 +16,15 @@ forward. Keep the listener private; do not open its port to the internet.
 - Holds or denies admissions when an expected edge stops reporting healthy.
 - Delays a queue-to-game handoff only when it happens within the configured
   three-second login grace; players who have already waited are sent normally.
+- Runs coordinator admission claims off AJQueue's callback thread so a slow
+  coordinator does not pause its waiting-room updates.
 - Suppresses repeat handoffs for ten seconds while a transfer settles, then
   allows AJQueue to retry if the player remains queued.
 - Stores queue-only PvP events separately from the main server's player data.
 - Keeps queue worlds and their inventories on the queue backend.
+- Shows live game, waiting-queue, and priority-queue counts in the server-list
+  hover sample; queue counts show as unavailable while the shared snapshot is
+  unhealthy, and player names are not exposed there.
 
 The queue fails closed if the coordinator or an expected edge is unavailable.
 The coordinator is a single point of service; it does not replicate its
@@ -32,7 +37,8 @@ edge's queued sessions, so those players must reconnect.
 - `src/main/java`: Velocity and AJQueue adapter.
 - `src/test/java`: Java client smoke test.
 - `test_coordinator.py`: coordinator behavior tests.
-- `integration_smoke.py`: Java client against a temporary coordinator.
+- `integration_smoke.py`: Java client against a temporary coordinator, including
+  delayed and unavailable coordinator responses.
 - `global-queue.properties.example`: per-edge config template.
 - `deploy/fiesta-global-queue.service`: systemd template for the coordinator.
 

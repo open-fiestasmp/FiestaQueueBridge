@@ -34,6 +34,11 @@ public final class GlobalQueueHolder extends QueueHolder {
         context = sharedContext;
     }
 
+    static QueueContext.QueueCounts displayCounts() {
+        QueueContext current = context;
+        return current == null ? null : current.displayCounts();
+    }
+
     @Override public String getIdentifier() { return "fiesta-global"; }
 
     private boolean useSharedQueue() {
