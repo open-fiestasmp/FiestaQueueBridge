@@ -80,6 +80,7 @@ public final class CoordinatorClientSmoke {
         UUID id = UUID.fromString("50000000-0000-0000-0000-000000000001");
         AtomicInteger sends = new AtomicInteger();
         CountDownLatch transferSent = new CountDownLatch(1);
+        CountDownLatch retrySent = new CountDownLatch(1);
         AdaptedPlayer adapted = (AdaptedPlayer) Proxy.newProxyInstance(AdaptedPlayer.class.getClassLoader(),
                 new Class<?>[]{AdaptedPlayer.class}, (proxy, method, methodArgs) -> switch (method.getName()) {
                     case "getUniqueId" -> id;
@@ -99,7 +100,12 @@ public final class CoordinatorClientSmoke {
                     case "getMaxOfflineTime" -> 0;
                     case "getTimeSinceOnline", "getAbsolutePosition", "getETA" -> 0;
                     case "getInitialServer" -> null;
-                    case "connect" -> { sends.incrementAndGet(); transferSent.countDown(); yield null; }
+                    case "connect" -> {
+                        int count = sends.incrementAndGet();
+                        if (count == 1) transferSent.countDown();
+                        if (count == 2) retrySent.countDown();
+                        yield null;
+                    }
                     default -> defaultValue(method.getReturnType());
                 });
         holder.addPlayer(local);
@@ -110,8 +116,11 @@ public final class CoordinatorClientSmoke {
         QueuePlayerImpl wrapped = (QueuePlayerImpl) localQueue.get(0);
         wrapped.setLeaveTime(System.currentTimeMillis()); // AJQueue's disconnect hook casts and calls this.
         context.recordLogin(id);
+        long connectStarted = System.nanoTime();
         wrapped.connect(null);
+        long connectMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectStarted);
         wrapped.connect(null);
+        if (connectMillis > 150) throw new AssertionError("queue handoff blocked while claiming the shared head");
         Thread.sleep(100);
         if (sends.get() != 0 || holder.getPosition(wrapped) != 1 ||
                 !transferSent.await(3, TimeUnit.SECONDS) || sends.get() != 1) {
@@ -122,7 +131,9 @@ public final class CoordinatorClientSmoke {
         if (sends.get() != 1) throw new AssertionError("queue retry sent a duplicate transfer before the first handoff completed");
         Thread.sleep(5100);
         wrapped.connect(null);
-        if (sends.get() != 2) throw new AssertionError("a queued player could not retry after the transfer timeout");
+        if (!retrySent.await(3, TimeUnit.SECONDS) || sends.get() != 2) {
+            throw new AssertionError("a queued player could not retry after the transfer timeout");
+        }
         wrapped.connect(null);
         if (sends.get() != 2) throw new AssertionError("an immediate queue retry sent a duplicate transfer");
 

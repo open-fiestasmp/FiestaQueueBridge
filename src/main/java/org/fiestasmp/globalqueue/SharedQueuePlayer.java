@@ -139,25 +139,28 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
         long generation = beginTransfer();
         if (generation < 0L) return;
         long delayMillis = context.remainingTransferDelayMillis(getUniqueId());
-        if (!context.claim(getUniqueId())) {
+        try {
+            context.scheduleTransfer(() -> claimAndTransfer(generation, player, server, delayMillis), 0L);
+        } catch (RejectedExecutionException e) {
+            clearTransfer(generation);
+        }
+    }
+
+    private void claimAndTransfer(long generation, QueuePlayer expected, AdaptedServer server,
+                                  long delayMillis) {
+        if (!isCurrentTransfer(generation)) return;
+        QueuePlayer current = delegate();
+        var online = current == null ? null : current.getPlayer();
+        if (current != expected || online == null || !online.isConnected() || !context.claim(getUniqueId())) {
             clearTransfer(generation);
             return;
         }
         if (delayMillis == 0L) {
-            requestTransfer(generation, player, server);
+            requestTransfer(generation, expected, server);
             return;
         }
         try {
-            context.scheduleTransfer(() -> {
-                if (!isCurrentTransfer(generation)) return;
-                QueuePlayer current = delegate();
-                var currentOnline = current == null ? null : current.getPlayer();
-                if (current == player && currentOnline != null && currentOnline.isConnected() &&
-                        context.claim(getUniqueId())) {
-                    if (requestTransfer(generation, player, server)) return;
-                }
-                clearTransfer(generation);
-            }, delayMillis);
+            context.scheduleTransfer(() -> claimAndTransfer(generation, expected, server, 0L), delayMillis);
         } catch (RejectedExecutionException e) {
             clearTransfer(generation);
         }
