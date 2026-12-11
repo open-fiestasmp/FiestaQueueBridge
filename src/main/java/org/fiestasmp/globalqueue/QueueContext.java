@@ -304,6 +304,29 @@ final class QueueContext {
         return result;
     }
 
+    QueueCounts displayCounts() {
+        QueueView current = view;
+        if (!current.healthy) return null;
+
+        Map<String, QueueEntry> active = new LinkedHashMap<>();
+        for (QueueEntry entry : current.express) {
+            if (!pendingRemovals.contains(entry.uuid)) active.put(entry.uuid, entry);
+        }
+        for (QueueEntry entry : current.standard) {
+            if (!pendingRemovals.contains(entry.uuid)) active.put(entry.uuid, entry);
+        }
+        for (PendingAdd pending : pendingAdds.values()) {
+            String uuid = pending.player.getUniqueId().toString().toLowerCase();
+            if (pendingRemovals.contains(uuid)) continue;
+            QueueType type = pending.player.getQueueType();
+            active.putIfAbsent(uuid, new QueueEntry(uuid, pending.player.getName(), nodeId, type,
+                    pending.player.getPriority(), pending.player.getMaxOfflineTime(), System.currentTimeMillis(), active.size() + 1));
+        }
+
+        int priority = (int) active.values().stream().filter(entry -> entry.priority > 0).count();
+        return new QueueCounts(active.size(), priority);
+    }
+
     QueuePlayer localDelegate(String uuid) {
         if (pendingRemovals.contains(uuid)) return null;
         return localPlayers.get(uuid);
@@ -391,4 +414,6 @@ final class QueueContext {
                     standard.stream().anyMatch(entry -> entry.uuid.equals(uuid));
         }
     }
+
+    record QueueCounts(int total, int priority) {}
 }

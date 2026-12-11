@@ -22,6 +22,9 @@ forward. Keep the listener private; do not open its port to the internet.
   allows AJQueue to retry if the player remains queued.
 - Stores queue-only PvP events separately from the main server's player data.
 - Keeps queue worlds and their inventories on the queue backend.
+- Shows live game, waiting-queue, and priority-queue counts in the server-list
+  hover sample; queue counts show as unavailable while the shared snapshot is
+  unhealthy, and player names are not exposed there.
 
 The queue fails closed if the coordinator or an expected edge is unavailable.
 The coordinator is a single point of service; it does not replicate its
