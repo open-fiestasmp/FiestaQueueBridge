@@ -31,6 +31,16 @@ The coordinator is a single point of service; it does not replicate its
 database or promote another host automatically. A proxy restart removes that
 edge's queued sessions, so those players must reconnect.
 
+## Handoff protocol
+
+After a successful coordinator claim, the queue holder switches the player's
+backend with Velocity's `connect(server)` API. It does not send Minecraft's
+Transfer packet, so this queue handoff does not require Velocity's
+`accepts-transfers` option. A `multiplayer.disconnect.transfers_disabled`
+disconnect points to an incoming transfer rejected by the receiving proxy; do
+not enable incoming transfers just to repair this local queue path. Any future
+cross-proxy transfer flow must preserve admission checks at its destination.
+
 ## Project files
 
 - `coordinator.py`: authenticated HTTP service backed by SQLite.
