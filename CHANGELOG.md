@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Count only transfers actually sent toward AJQueue's retry limit. Waiting for
+  another edge or the coordinator no longer exhausts the limit.
 - Merge each edge heartbeat and queue snapshot into one coordinator transaction.
 - Read queue snapshots without taking a SQLite write lock.
 - Flush coordinator request logs as they are written and include SQLite's safe

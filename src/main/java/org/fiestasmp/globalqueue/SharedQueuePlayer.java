@@ -20,6 +20,7 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
     private long offlineSinceMillis;
     private boolean transferPending;
     private long transferGeneration;
+    private int transferAttempts;
 
     SharedQueuePlayer(QueueContext context, QueueServer queueServer, QueueContext.QueueEntry entry, int index) {
         super(UUID.fromString(entry.uuid), entry.name, queueServer, entry.priority, entry.maxOfflineSeconds, entry.type);
@@ -83,6 +84,7 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
     synchronized void cancelPendingTransfer() {
         transferGeneration++;
         transferPending = false;
+        transferAttempts = 0;
     }
     private synchronized long beginTransfer() {
         if (transferPending) return -1L;
@@ -102,20 +104,20 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
             clearTransfer(generation);
         }
     }
-    private synchronized boolean requestTransfer(long generation, QueuePlayer expected, AdaptedServer server) {
-        if (!transferPending || transferGeneration != generation) return false;
+    private synchronized void requestTransfer(long generation, QueuePlayer expected, AdaptedServer server) {
+        if (!transferPending || transferGeneration != generation) return;
         QueuePlayer current = delegate();
         var online = current == null ? null : current.getPlayer();
         if (current != expected || online == null || !online.isConnected()) {
             transferPending = false;
-            return false;
+            return;
         }
         try {
+            transferAttempts++;
             current.connect(server);
         } finally {
             scheduleTransferRetry(generation);
         }
-        return true;
     }
     @Override public int getMaxOfflineTime() {
         QueuePlayer player = delegate();
@@ -133,6 +135,11 @@ final class SharedQueuePlayer extends QueuePlayerImpl {
         return wait > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) wait;
     }
     @Override public void connect(AdaptedServer server) {
+        // AJQueue increments its counter before calling connect, even when the
+        // shared queue has not granted a transfer. Count only actual sends.
+        int attempts;
+        synchronized (this) { attempts = transferAttempts; }
+        context.recordSendAttempts(this, attempts);
         QueuePlayer player = delegate();
         var online = player == null ? null : player.getPlayer();
         if (online == null || !online.isConnected()) return;

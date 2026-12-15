@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,7 +65,12 @@ public final class CoordinatorClientSmoke {
         properties.setProperty("coordinatorUrl", args[0]);
         properties.setProperty("hmacKeyHex", args[1]);
         properties.setProperty("transferDelayMillis", "1000");
-        QueueContext context = QueueContext.create(properties, LoggerFactory.getLogger("FiestaGlobalQueueSmoke"));
+        Map<QueuePlayer, Integer> attempts = new ConcurrentHashMap<>();
+        QueueContext context = QueueContext.create(properties, LoggerFactory.getLogger("FiestaGlobalQueueSmoke"),
+                (player, count) -> {
+                    if (count == 0) attempts.remove(player);
+                    else attempts.put(player, count);
+                });
         context.refresh();
         GlobalQueueHolder.setContext(context);
         AtomicReference<QueueHolder> holderRef = new AtomicReference<>();
@@ -125,6 +131,10 @@ public final class CoordinatorClientSmoke {
         if (sends.get() != 0 || holder.getPosition(wrapped) != 1 ||
                 !transferSent.await(3, TimeUnit.SECONDS) || sends.get() != 1) {
             throw new AssertionError("holder position or guarded connect path failed");
+        }
+        wrapped.connect(null);
+        if (!Integer.valueOf(1).equals(attempts.get(wrapped))) {
+            throw new AssertionError("AJQueue did not retain the actual transfer attempt");
         }
         Thread.sleep(5100);
         wrapped.connect(null);
@@ -190,6 +200,25 @@ public final class CoordinatorClientSmoke {
         if (removedSends.get() != 0 || holder.getTotalQueueSize() != 0) {
             throw new AssertionError("removing a queued entry did not cancel its delayed transfer");
         }
+
+        String remoteId = "50000000-0000-0000-0000-000000000004";
+        luna.call(Map.of("action", "enqueue", "queue", "fiesta", "uuid", remoteId,
+                "name", "RemoteHead", "type", "standard", "priority", 0, "maxOfflineSeconds", 0));
+        context.refresh();
+        holder.addPlayer(removedLocal);
+        QueuePlayer waiting = holder.findPlayer(removedId);
+        for (int i = 0; i < 20; i++) {
+            // AJQueue increments this before every call to connect.
+            attempts.merge(waiting, 1, Integer::sum);
+            waiting.connect(null);
+            if (attempts.containsKey(waiting)) {
+                throw new AssertionError("denied or pending handoffs consumed AJQueue retries");
+            }
+        }
+        Thread.sleep(1100);
+        if (removedSends.get() != 0) throw new AssertionError("a player passed the remote queue head");
+        holder.removePlayer(waiting);
+        luna.call(Map.of("action", "remove", "queue", "fiesta", "uuid", remoteId));
         context.close();
 
         int unavailablePort;

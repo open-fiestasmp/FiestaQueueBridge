@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.kyori.adventure.text.Component;
 import org.slf4j.Logger;
+import us.ajg0702.queue.api.AjQueueAPI;
 import us.ajg0702.queue.api.players.QueuePlayer;
 import us.ajg0702.queue.api.queues.QueueType;
 
@@ -25,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 
 /** Shared state and network client used by each holder instance on one edge. */
 final class QueueContext {
@@ -33,6 +35,7 @@ final class QueueContext {
     private final String nodeId;
     private final long pollIntervalMillis;
     private final long transferDelayMillis;
+    private final BiConsumer<QueuePlayer, Integer> sendAttempts;
     private final ScheduledExecutorService transferScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "fiesta-queue-transfer");
         thread.setDaemon(true);
@@ -49,15 +52,21 @@ final class QueueContext {
     private volatile long lastWarningMillis;
 
     private QueueContext(CoordinatorClient client, Logger logger, String nodeId, long pollIntervalMillis,
-                         long transferDelayMillis) {
+                         long transferDelayMillis, BiConsumer<QueuePlayer, Integer> sendAttempts) {
         this.client = client;
         this.logger = logger;
         this.nodeId = nodeId;
         this.pollIntervalMillis = pollIntervalMillis;
         this.transferDelayMillis = transferDelayMillis;
+        this.sendAttempts = sendAttempts;
     }
 
     static QueueContext create(Properties properties, Logger logger) throws Exception {
+        return create(properties, logger, QueueContext::setAjQueueAttempts);
+    }
+
+    static QueueContext create(Properties properties, Logger logger,
+                               BiConsumer<QueuePlayer, Integer> sendAttempts) throws Exception {
         String node = required(properties, "nodeId");
         if (!node.matches("[A-Za-z0-9_.-]{1,32}")) throw new IllegalArgumentException("invalid nodeId");
         String endpoint = required(properties, "coordinatorUrl");
@@ -71,7 +80,22 @@ final class QueueContext {
         long timeout = bounded(properties, "requestTimeoutMillis", 1000, 200, 5000);
         long poll = bounded(properties, "pollIntervalMillis", 1000, 250, 10000);
         long transferDelay = bounded(properties, "transferDelayMillis", 3000, 0, 10000);
-        return new QueueContext(new CoordinatorClient(endpoint, node, key, timeout), logger, node, poll, transferDelay);
+        return new QueueContext(new CoordinatorClient(endpoint, node, key, timeout), logger, node, poll,
+                transferDelay, sendAttempts);
+    }
+
+    private static void setAjQueueAttempts(QueuePlayer player, int attempts) {
+        var api = AjQueueAPI.getInstance();
+        if (api == null || api.getQueueManager() == null) return;
+        var manager = api.getQueueManager();
+        synchronized (manager) {
+            if (attempts == 0) manager.getSendingAttempts().remove(player);
+            else manager.getSendingAttempts().put(player, attempts);
+        }
+    }
+
+    void recordSendAttempts(QueuePlayer player, int attempts) {
+        sendAttempts.accept(player, attempts);
     }
 
     private static String required(Properties properties, String key) {
