@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import us.ajg0702.queue.api.QueueManager;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** End-to-end protocol check against the local coordinator test harness. */
@@ -66,11 +67,16 @@ public final class CoordinatorClientSmoke {
         properties.setProperty("hmacKeyHex", args[1]);
         properties.setProperty("transferDelayMillis", "1000");
         Map<QueuePlayer, Integer> attempts = new ConcurrentHashMap<>();
-        QueueContext context = QueueContext.create(properties, LoggerFactory.getLogger("FiestaGlobalQueueSmoke"),
-                (player, count) -> {
-                    if (count == 0) attempts.remove(player);
-                    else attempts.put(player, count);
+        QueueManager manager = (QueueManager) Proxy.newProxyInstance(QueueManager.class.getClassLoader(),
+                new Class<?>[]{QueueManager.class}, (proxy, method, methodArgs) -> {
+                    if (method.getName().equals("getSendingAttempts")) {
+                        if (!Thread.holdsLock(proxy)) throw new AssertionError("AJQueue manager lock not held");
+                        return attempts;
+                    }
+                    return defaultValue(method.getReturnType());
                 });
+        QueueContext context = QueueContext.create(properties, LoggerFactory.getLogger("FiestaGlobalQueueSmoke"),
+                (player, count) -> QueueContext.setAjQueueAttempts(manager, player, count));
         context.refresh();
         GlobalQueueHolder.setContext(context);
         AtomicReference<QueueHolder> holderRef = new AtomicReference<>();

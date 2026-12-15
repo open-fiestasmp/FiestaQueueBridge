@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import net.kyori.adventure.text.Component;
 import org.slf4j.Logger;
 import us.ajg0702.queue.api.AjQueueAPI;
+import us.ajg0702.queue.api.QueueManager;
 import us.ajg0702.queue.api.players.QueuePlayer;
 import us.ajg0702.queue.api.queues.QueueType;
 
@@ -87,7 +88,10 @@ final class QueueContext {
     private static void setAjQueueAttempts(QueuePlayer player, int attempts) {
         var api = AjQueueAPI.getInstance();
         if (api == null || api.getQueueManager() == null) return;
-        var manager = api.getQueueManager();
+        setAjQueueAttempts(api.getQueueManager(), player, attempts);
+    }
+
+    static void setAjQueueAttempts(QueueManager manager, QueuePlayer player, int attempts) {
         synchronized (manager) {
             if (attempts == 0) manager.getSendingAttempts().remove(player);
             else manager.getSendingAttempts().put(player, attempts);
