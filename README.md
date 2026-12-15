@@ -87,3 +87,22 @@ files, SSH forward, proxy properties, and rollout checks. See
 ## License
 
 MIT. Velocity and AJQueue remain separate projects with their own licenses.
+
+## Capacity regression test
+
+The loopback test starts Velocity, AJQueue, the shared coordinator and two
+mock Minecraft backends. It checks that a player stays in the waiting backend
+at six players and moves to the game after a slot opens. The mock advertises a
+backend maximum of 20, so the test also catches a stale AJQueue manual limit.
+It does not connect to a live server.
+
+Build the plugin as described above, then run
+
+```sh
+npm ci --prefix tests/capacity --ignore-scripts --no-audit --no-fund
+VELOCITY_API="$VELOCITY_API" AJQUEUE_API="$AJQUEUE_API" \
+  QUEUE_PLUGIN_JAR=build/FiestaGlobalQueue.jar python3 tests/capacity/check.py
+```
+
+The test requires Java, Node.js, npm and Python 3.10 or newer. It downloads
+Minecraft protocol test dependencies through npm. API JARs remain local.
