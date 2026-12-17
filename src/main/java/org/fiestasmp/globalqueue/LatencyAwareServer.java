@@ -24,10 +24,20 @@ final class LatencyAwareServer implements AdaptedServer {
     @Override public ServerHealth getHealthStatus() {
         ServerHealth status = delegate.getHealthStatus();
         if (status != ServerHealth.UNHEALTHY || !delegate.isOnline()) return status;
-        if (health.healthy() && delegate.getLastPing().map(ping -> ping.getLatency() > 300).orElse(false)) {
+        if (delegate.getLastPing().map(ping -> ping.getLatency() > 300).orElse(false) &&
+                (health.healthy() || idleWithoutMetrics())) {
             return ServerHealth.LITTLE_SLOW;
         }
         return status;
+    }
+
+    private boolean idleWithoutMetrics() {
+        // AJQueue's Paper metrics travel through players, so an empty world has
+        // no fresh sample. Pace its first admission without declaring it healthy.
+        return !health.hasRecentSample() &&
+                delegate.getLastPing().map(ping -> ping.getPlayerCount() == 0 && ping.getMaxPlayers() > 0).orElse(false) &&
+                delegate.getTPS().map(tps -> tps >= 19.5).orElse(true) &&
+                delegate.getMSPT().map(mspt -> mspt < 50).orElse(true);
     }
 
     @Override public AdaptedServerInfo getServerInfo() { return delegate.getServerInfo(); }

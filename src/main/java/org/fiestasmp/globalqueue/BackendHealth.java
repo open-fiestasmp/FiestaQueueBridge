@@ -36,11 +36,19 @@ final class BackendHealth {
     }
 
     boolean healthy() {
+        Sample current = recent();
+        return current != null && current.tps >= 19.5 && current.mspt < 50;
+    }
+
+    boolean hasRecentSample() {
+        return recent() != null;
+    }
+
+    private Sample recent() {
         Sample current = local;
         Sample remote = shared;
         if (remote != null && (current == null || remote.observedNanos > current.observedNanos)) current = remote;
-        return current != null && System.nanoTime() - current.observedNanos < MAX_AGE_NANOS &&
-                current.tps >= 19.5 && current.mspt < 50;
+        return current != null && System.nanoTime() - current.observedNanos < MAX_AGE_NANOS ? current : null;
     }
 
     Map<String, Object> report() {

@@ -21,8 +21,11 @@ AJQueue also treats a status response over 300 ms as unhealthy. A remote edge
 can see that delay even when Paper is running well. The bridge shares recent
 TPS and MSPT messages received from the Fiesta backend through the authenticated
 coordinator. When both metrics are healthy, the edge uses AJQueue's slower
-five-second admission interval for a high-latency backend. Missing, stale or
-unhealthy measurements retain the normal unhealthy-server delay. Capacity,
+five-second admission interval for a high-latency backend. An empty backend
+cannot send player-carried metrics. If its status reports zero players and a
+positive capacity, the same interval allows the first admission unless an
+available metric indicates poor health. Missing or stale metrics on an occupied
+backend retain the normal unhealthy-server delay. Capacity,
 access checks and the global head claim still apply. Health expires after eight
 seconds, so an edge with no fresh report continues conservatively.
 

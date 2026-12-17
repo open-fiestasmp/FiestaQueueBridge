@@ -100,7 +100,8 @@ Keep the API JARs out of Git unless their owners permit redistribution.
 
 For a distant backend, run the same test with a delayed status response and
 health reports. The guard test verifies that missing or unhealthy telemetry
-retains AJQueue's slower admission interval.
+retains AJQueue's slower admission interval on an occupied backend. An empty
+backend can admit its first player without a player-carried health report.
 
 ```sh
 FIESTA_TEST_PING_DELAY_MS=450 FIESTA_TEST_REPORT_HEALTH=1 \
