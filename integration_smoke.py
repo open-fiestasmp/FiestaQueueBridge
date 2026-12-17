@@ -66,6 +66,8 @@ def main() -> None:
             if result.returncode != 0:
                 raise RuntimeError("Java integration smoke failed:\n" + result.stdout + result.stderr)
             print(result.stdout.strip())
+            subprocess.run(["java", "-cp", classpath, "org.fiestasmp.globalqueue.HealthSmoke"],
+                           check=True, timeout=10)
         finally:
             server.shutdown()
             server.server_close()

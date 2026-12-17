@@ -17,6 +17,15 @@ lanes. A claim is denied if an expected proxy heartbeat is stale. This prevents
 two proxies from admitting different players while they disagree about the
 queue head.
 
+AJQueue also treats a status response over 300 ms as unhealthy. A remote edge
+can see that delay even when Paper is running well. The bridge shares recent
+TPS and MSPT messages received from the Fiesta backend through the authenticated
+coordinator. When both metrics are healthy, the edge uses AJQueue's slower
+five-second admission interval for a high-latency backend. Missing, stale or
+unhealthy measurements retain the normal unhealthy-server delay. Capacity,
+access checks and the global head claim still apply. Health expires after eight
+seconds, so an edge with no fresh report continues conservatively.
+
 ## Data separation
 
 The coordinator stores queue entries and queue PvP event totals. It does not

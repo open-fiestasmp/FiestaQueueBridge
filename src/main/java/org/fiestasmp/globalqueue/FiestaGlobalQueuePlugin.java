@@ -5,6 +5,7 @@ import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.PostLoginEvent;
+import com.velocitypowered.api.event.connection.PluginMessageEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyPingEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
@@ -13,6 +14,7 @@ import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.server.ServerPing;
 import org.slf4j.Logger;
 import us.ajg0702.queue.api.AjQueueAPI;
+import us.ajg0702.queue.api.events.BuildServersEvent;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -33,6 +35,7 @@ public final class FiestaGlobalQueuePlugin {
     private final Logger logger;
     private final Path dataDirectory;
     private final AtomicBoolean registered = new AtomicBoolean();
+    private final BackendHealth backendHealth = new BackendHealth();
     private ScheduledExecutorService worker;
     private QueueContext context;
 
@@ -62,7 +65,7 @@ public final class FiestaGlobalQueuePlugin {
             try (var input = Files.newInputStream(configFile)) {
                 config.load(input);
             }
-            context = QueueContext.create(config, logger);
+            context = QueueContext.create(config, logger, backendHealth);
             GlobalQueueHolder.setContext(context);
             worker = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread thread = new Thread(r, "fiesta-global-queue");
@@ -84,6 +87,14 @@ public final class FiestaGlobalQueuePlugin {
         if (registered.get() || AjQueueAPI.getInstance() == null) return;
         try {
             AjQueueAPI.getQueueHolderRegistry().register("fiesta-global", GlobalQueueHolder.class);
+            AjQueueAPI.getInstance().listen(BuildServersEvent.class, event -> {
+                for (var server : event.getServers()) {
+                    if ("fiesta".equalsIgnoreCase(server.getName()) && !(server instanceof LatencyAwareServer)) {
+                        event.addServer(new LatencyAwareServer(server, backendHealth));
+                        logger.info("[FiestaGlobalQueue] Enabled health-aware admission for the Fiesta backend.");
+                    }
+                }
+            });
             if (registered.compareAndSet(false, true)) {
                 logger.info("[FiestaGlobalQueue] Registered AJQueue holder; allow AJQueue's configured server-load delay before creating queue servers.");
             }
@@ -104,6 +115,11 @@ public final class FiestaGlobalQueuePlugin {
         } catch (Throwable e) {
             logger.warn("[FiestaGlobalQueue] Could not inspect AJQueue targets after startup.", e);
         }
+    }
+
+    @Subscribe
+    public void onPluginMessage(PluginMessageEvent event) {
+        backendHealth.receive(event);
     }
 
     @Subscribe

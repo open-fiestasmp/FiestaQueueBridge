@@ -98,6 +98,20 @@ coordinator. Both tests start disposable loopback services and clean them up
 on exit. The test uses the `minecraft-protocol` package in `tests/capacity`.
 Keep the API JARs out of Git unless their owners permit redistribution.
 
+For a distant backend, run the same test with a delayed status response and
+health reports. The guard test verifies that missing or unhealthy telemetry
+retains AJQueue's slower admission interval.
+
+```sh
+FIESTA_TEST_PING_DELAY_MS=450 FIESTA_TEST_REPORT_HEALTH=1 \
+  python3 tests/capacity/check.py --readmission
+FIESTA_TEST_PING_DELAY_MS=450 \
+  python3 tests/capacity/check.py --readmission --shared-health
+FIESTA_TEST_PING_DELAY_MS=450 FIESTA_TEST_REPORT_HEALTH=1 \
+  FIESTA_TEST_HEALTH_TPS=17 FIESTA_TEST_HEALTH_MSPT=75 \
+  python3 tests/capacity/check.py --health-guard
+```
+
 ## Setup
 
 See [docs/deployment.md](docs/deployment.md) for the coordinator service, key

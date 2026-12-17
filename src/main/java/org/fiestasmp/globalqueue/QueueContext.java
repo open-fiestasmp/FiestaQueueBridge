@@ -35,6 +35,7 @@ import java.util.function.BiConsumer;
 /** Shared state and network client used by each holder instance on one edge. */
 final class QueueContext {
     private final CoordinatorClient client;
+    private final BackendHealth backendHealth;
     private final Logger logger;
     private final String nodeId;
     private final long pollIntervalMillis;
@@ -63,9 +64,10 @@ final class QueueContext {
     private volatile boolean nodeReset;
     private volatile long lastWarningMillis;
 
-    private QueueContext(CoordinatorClient client, Logger logger, String nodeId, long pollIntervalMillis,
+    private QueueContext(CoordinatorClient client, BackendHealth backendHealth, Logger logger, String nodeId, long pollIntervalMillis,
                          long transferDelayMillis, BiConsumer<QueuePlayer, Integer> sendAttempts) {
         this.client = client;
+        this.backendHealth = backendHealth;
         this.logger = logger;
         this.nodeId = nodeId;
         this.pollIntervalMillis = pollIntervalMillis;
@@ -74,11 +76,20 @@ final class QueueContext {
     }
 
     static QueueContext create(Properties properties, Logger logger) throws Exception {
-        return create(properties, logger, QueueContext::setAjQueueAttempts);
+        return create(properties, logger, new BackendHealth(), QueueContext::setAjQueueAttempts);
+    }
+
+    static QueueContext create(Properties properties, Logger logger, BackendHealth health) throws Exception {
+        return create(properties, logger, health, QueueContext::setAjQueueAttempts);
     }
 
     static QueueContext create(Properties properties, Logger logger,
                                BiConsumer<QueuePlayer, Integer> sendAttempts) throws Exception {
+        return create(properties, logger, new BackendHealth(), sendAttempts);
+    }
+
+    private static QueueContext create(Properties properties, Logger logger, BackendHealth health,
+                                       BiConsumer<QueuePlayer, Integer> sendAttempts) throws Exception {
         String node = required(properties, "nodeId");
         if (!node.matches("[A-Za-z0-9_.-]{1,32}")) throw new IllegalArgumentException("invalid nodeId");
         String endpoint = required(properties, "coordinatorUrl");
@@ -92,7 +103,7 @@ final class QueueContext {
         long timeout = bounded(properties, "requestTimeoutMillis", 1000, 200, 5000);
         long poll = bounded(properties, "pollIntervalMillis", 1000, 250, 10000);
         long transferDelay = bounded(properties, "transferDelayMillis", 3000, 0, 10000);
-        return new QueueContext(new CoordinatorClient(endpoint, node, key, timeout), logger, node, poll,
+        return new QueueContext(new CoordinatorClient(endpoint, node, key, timeout), health, logger, node, poll,
                 transferDelay, sendAttempts);
     }
 
@@ -143,7 +154,11 @@ final class QueueContext {
                     nodeReset = true;
                     logger.info("[FiestaGlobalQueue] Cleared stale entries for this edge after startup.");
                 }
-                applySnapshot(client.call(Map.of("action", "refresh")));
+                Map<String, Object> refresh = new LinkedHashMap<>();
+                refresh.put("action", "refresh");
+                Map<String, Object> health = backendHealth.report();
+                if (health != null) refresh.put("backendHealth", health);
+                applySnapshot(client.call(refresh));
                 scheduleDrain(0);
             } catch (Exception e) {
                 markUnhealthy();
@@ -299,6 +314,7 @@ final class QueueContext {
     private void applySnapshot(JsonObject response) {
         JsonObject source = response.has("snapshot") ? response.getAsJsonObject("snapshot") : response;
         if (!source.has("queues")) return;
+        backendHealth.update(source);
         JsonObject queues = source.getAsJsonObject("queues");
         JsonObject nodes = source.getAsJsonObject("nodes");
         Map<String, Long> nodeTimes = new LinkedHashMap<>();

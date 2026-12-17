@@ -67,6 +67,25 @@ class QueueCoordinatorTest(unittest.TestCase):
         self.coordinator.dispatch("luna", {"action": "remove", "uuid": a}, self.now + 3)
         self.assertTrue(self.coordinator.dispatch("oracle", {"action": "claim", "uuid": b}, self.now + 4)["claimed"])
 
+    def test_backend_health_is_shared_and_expires(self):
+        sample = {"tps": 20, "mspt": 12.5, "ageMs": 300}
+        self.coordinator.dispatch("oracle", {"action": "refresh", "backendHealth": sample}, self.now)
+        snapshot = self.coordinator.dispatch("luna", {"action": "refresh"}, self.now + 100)
+        self.assertEqual({"tps": 20, "mspt": 12.5, "ageMs": 400}, snapshot["backendHealth"])
+        self.assertIsNone(self.coordinator.dispatch("luna", {"action": "snapshot"}, self.now + 7700)["backendHealth"])
+        snapshot = self.coordinator.dispatch("luna", {"action": "refresh", "backendHealth": {
+            "tps": 18, "mspt": 60, "ageMs": 0
+        }}, self.now + 500)
+        self.assertEqual({"tps": 18, "mspt": 60, "ageMs": 0}, snapshot["backendHealth"])
+        for invalid in ({"tps": float("nan"), "mspt": 1, "ageMs": 0},
+                        {"tps": 20, "mspt": -1, "ageMs": 0},
+                        {"tps": 20, "mspt": 1, "ageMs": 8000}, None):
+            result = self.coordinator.dispatch("oracle", {"action": "refresh", "backendHealth": invalid}, self.now + 1)
+            self.assertIsNone(result["backendHealth"])
+        self.coordinator.dispatch("oracle", {"action": "reset-node"}, self.now + 501)
+        self.coordinator.dispatch("luna", {"action": "reset-node"}, self.now + 502)
+        self.assertIsNone(self.coordinator.dispatch("oracle", {"action": "snapshot"}, self.now + 503)["backendHealth"])
+
     def test_claim_uses_oldest_head_across_express_and_standard(self):
         standard = "00000000-0000-0000-0000-000000000011"
         express = "00000000-0000-0000-0000-000000000012"
