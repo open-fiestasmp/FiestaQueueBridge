@@ -13,6 +13,7 @@ import us.ajg0702.queue.api.queues.QueueType;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -24,8 +25,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
@@ -42,11 +45,19 @@ final class QueueContext {
         thread.setDaemon(true);
         return thread;
     });
+    private final ScheduledExecutorService mutationWorker = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "fiesta-queue-mutations");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ConcurrentHashMap<String, QueuePlayer> localPlayers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> loginTimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingAdd> pendingAdds = new ConcurrentHashMap<>();
-    private final Set<String> pendingRemovals = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Long> pendingRemovals = new ConcurrentHashMap<>();
     private final AtomicLong nextPendingSequence = new AtomicLong();
+    private final AtomicBoolean drainScheduled = new AtomicBoolean();
+    private final Object stateLock = new Object();
+    private final ArrayDeque<Mutation> mutations = new ArrayDeque<>();
     private final Object mutationLock = new Object();
     private volatile QueueView view = QueueView.empty();
     private volatile boolean nodeReset;
@@ -132,9 +143,8 @@ final class QueueContext {
                     nodeReset = true;
                     logger.info("[FiestaGlobalQueue] Cleared stale entries for this edge after startup.");
                 }
-                flushPendingRemovals();
-                flushPendingAdds();
                 applySnapshot(client.call(Map.of("action", "refresh")));
+                scheduleDrain(0);
             } catch (Exception e) {
                 markUnhealthy();
                 warnLimited("Coordinator refresh failed; claims remain denied until Oracle and all expected edges are healthy.", e);
@@ -142,62 +152,80 @@ final class QueueContext {
         }
     }
 
-    private void flushPendingRemovals() {
-        for (String uuid : List.copyOf(pendingRemovals)) {
-            try {
-                JsonObject result = client.call(Map.of("action", "remove", "queue", "fiesta", "uuid", uuid));
-                applySnapshot(result);
-                if (pendingRemovals.remove(uuid)) localPlayers.remove(uuid);
-            } catch (Exception e) {
-                warnLimited("A queue removal is waiting for coordinator recovery.", e);
-            }
+    private void scheduleDrain(long delayMillis) {
+        if (!drainScheduled.compareAndSet(false, true)) return;
+        try {
+            mutationWorker.schedule(this::drainMutations, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            drainScheduled.set(false);
         }
     }
 
-    private void flushPendingAdds() {
-        List<Map.Entry<String, PendingAdd>> ordered = new ArrayList<>(pendingAdds.entrySet());
-        ordered.sort(Comparator.comparingLong(entry -> entry.getValue().sequence));
-        for (Map.Entry<String, PendingAdd> entry : ordered) {
-            PendingAdd pending = entry.getValue();
-            if (pendingRemovals.contains(entry.getKey())) continue;
-            try {
-                JsonObject response = client.call(enqueueRequest(pending.player, pending.position));
-                applySnapshot(response);
-                pendingAdds.remove(entry.getKey(), pending);
-            } catch (CoordinatorClient.CoordinatorException e) {
-                if ("duplicate".equals(e.code)) {
-                    pendingAdds.remove(entry.getKey(), pending);
-                    localPlayers.remove(entry.getKey(), pending.player);
-                    disconnectDuplicate(pending.player);
+    private void drainMutations() {
+        long retryDelay = 0;
+        try {
+            while (true) {
+                Mutation mutation;
+                synchronized (stateLock) { mutation = mutations.peekFirst(); }
+                if (mutation == null) return;
+                synchronized (mutationLock) {
+                    if (!nodeReset) {
+                        retryDelay = 2000;
+                        return;
+                    }
+                    try {
+                        JsonObject response = client.call(mutation.add == null
+                                ? Map.of("action", "remove", "queue", "fiesta", "uuid", mutation.uuid)
+                                : enqueueRequest(mutation.add.player, mutation.add.position));
+                        applySnapshot(response);
+                    } catch (CoordinatorClient.CoordinatorException e) {
+                        if (mutation.add != null && ("duplicate".equals(e.code) || e.code.startsWith("bad_"))) {
+                            boolean disconnect;
+                            synchronized (stateLock) {
+                                disconnect = pendingAdds.remove(mutation.uuid, mutation.add) &&
+                                        localPlayers.remove(mutation.uuid, mutation.add.player);
+                            }
+                            if (disconnect) {
+                                if ("duplicate".equals(e.code)) disconnectDuplicate(mutation.add.player);
+                                else disconnectInvalid(mutation.add.player);
+                            }
+                            warnLimited("A queue arrival was rejected by the coordinator.", e);
+                        } else if (!(mutation.add == null && "wrong_owner".equals(e.code))) {
+                            markUnhealthy();
+                            warnLimited("A queue update is waiting for coordinator recovery.", e);
+                            retryDelay = 2000;
+                            return;
+                        }
+                    } catch (Exception e) {
+                        markUnhealthy();
+                        warnLimited("A queue update is waiting for coordinator recovery.", e);
+                        retryDelay = 2000;
+                        return;
+                    }
                 }
-                warnLimited("A pending arrival could not be synchronized.", e);
-            } catch (Exception e) {
-                warnLimited("A local queue arrival is being held until shared ordering is available.", e);
-                return;
+                synchronized (stateLock) {
+                    mutations.removeFirst();
+                    if (mutation.add == null) pendingRemovals.remove(mutation.uuid, mutation.sequence);
+                    else pendingAdds.remove(mutation.uuid, mutation.add);
+                }
+            }
+        } finally {
+            drainScheduled.set(false);
+            synchronized (stateLock) {
+                if (!mutations.isEmpty()) scheduleDrain(retryDelay);
             }
         }
     }
 
     void addPlayer(QueuePlayer player, Integer position) {
-        synchronized (mutationLock) {
+        synchronized (stateLock) {
             String uuid = player.getUniqueId().toString().toLowerCase();
-            pendingRemovals.remove(uuid);
             localPlayers.put(uuid, player);
-            try {
-                JsonObject response = client.call(enqueueRequest(player, position));
-                applySnapshot(response);
-                pendingAdds.remove(uuid);
-            } catch (CoordinatorClient.CoordinatorException e) {
-                if ("duplicate".equals(e.code)) {
-                    localPlayers.remove(uuid, player);
-                    disconnectDuplicate(player);
-                    warnLimited("A second edge attempted to queue the same offline-account identity; duplicate was rejected.", e);
-                    return;
-                }
-                holdLocally(uuid, player, position, e);
-            } catch (Exception e) {
-                holdLocally(uuid, player, position, e);
-            }
+            long sequence = nextPendingSequence.incrementAndGet();
+            PendingAdd pending = new PendingAdd(player, position, sequence);
+            pendingAdds.put(uuid, pending);
+            mutations.addLast(new Mutation(uuid, pending, sequence));
+            scheduleDrain(0);
         }
     }
 
@@ -214,16 +242,6 @@ final class QueueContext {
         return request;
     }
 
-    private void holdLocally(String uuid, QueuePlayer player, Integer position, Exception cause) {
-        pendingAdds.put(uuid, new PendingAdd(player, position, nextPendingSequence.incrementAndGet()));
-        markUnhealthy();
-        var online = player.getPlayer();
-        if (online != null && online.isConnected()) {
-            online.sendMessage(Component.text("The shared queue is temporarily unavailable. You will stay queued and will not be sent until service recovers."));
-        }
-        warnLimited("Could not write a queue arrival; it is held locally and cannot be admitted until synchronization succeeds.", cause);
-    }
-
     private void disconnectDuplicate(QueuePlayer player) {
         var online = player.getPlayer();
         if (online != null && online.isConnected()) {
@@ -231,26 +249,29 @@ final class QueueContext {
         }
     }
 
+    private void disconnectInvalid(QueuePlayer player) {
+        var online = player.getPlayer();
+        if (online != null && online.isConnected()) {
+            online.kick(Component.text("Your queue entry could not be validated. Please reconnect or contact staff."));
+        }
+    }
+
     void removePlayer(QueuePlayer player) {
-        synchronized (mutationLock) {
+        if (player instanceof SharedQueuePlayer shared) shared.cancelPendingTransfer();
+        synchronized (stateLock) {
             String uuid = player.getUniqueId().toString().toLowerCase();
-            if (player instanceof SharedQueuePlayer shared) shared.cancelPendingTransfer();
-            pendingAdds.remove(uuid);
             QueuePlayer local = player instanceof SharedQueuePlayer shared ? shared.localQueuePlayer() : player;
-            if (local != null) localPlayers.remove(uuid, local);
-            try {
-                JsonObject response = client.call(Map.of("action", "remove", "queue", "fiesta", "uuid", uuid));
-                applySnapshot(response);
-                pendingRemovals.remove(uuid);
-            } catch (Exception e) {
-                pendingRemovals.add(uuid);
-                markUnhealthy();
-                warnLimited("A queue removal is waiting for coordinator recovery; that player is locally hidden and cannot be resent.", e);
-            }
+            if (local == null || !localPlayers.remove(uuid, local)) return;
+            pendingAdds.remove(uuid);
+            long sequence = nextPendingSequence.incrementAndGet();
+            pendingRemovals.put(uuid, sequence);
+            mutations.addLast(new Mutation(uuid, null, sequence));
+            scheduleDrain(0);
         }
     }
 
     boolean claim(UUID uuid) {
+        if (!isSynchronized(uuid)) return false;
         try {
             JsonObject response = client.call(Map.of("action", "claim", "queue", "fiesta", "uuid", uuid.toString()));
             return response.has("claimed") && response.get("claimed").getAsBoolean();
@@ -261,11 +282,17 @@ final class QueueContext {
         }
     }
 
+    boolean isSynchronized(UUID uuid) {
+        String id = uuid.toString().toLowerCase();
+        return !pendingAdds.containsKey(id) && !pendingRemovals.containsKey(id);
+    }
+
     void scheduleTransfer(Runnable transfer, long delayMillis) {
         transferScheduler.schedule(transfer, delayMillis, TimeUnit.MILLISECONDS);
     }
 
     void close() {
+        mutationWorker.shutdownNow();
         transferScheduler.shutdownNow();
     }
 
@@ -318,9 +345,12 @@ final class QueueContext {
     List<QueueEntry> entries(QueueType type) {
         QueueView current = view;
         List<QueueEntry> source = type == QueueType.EXPRESS ? current.express : current.standard;
-        List<QueueEntry> result = new ArrayList<>(source);
+        List<QueueEntry> result = new ArrayList<>();
+        for (QueueEntry entry : source) {
+            if (!pendingRemovals.containsKey(entry.uuid)) result.add(entry);
+        }
         List<PendingAdd> provisional = pendingAdds.values().stream()
-                .filter(p -> p.player.getQueueType() == type && !pendingRemovals.contains(p.player.getUniqueId().toString().toLowerCase()))
+                .filter(p -> p.player.getQueueType() == type && !pendingRemovals.containsKey(p.player.getUniqueId().toString().toLowerCase()))
                 .sorted(Comparator.comparingLong(p -> p.sequence))
                 .toList();
         for (PendingAdd pending : provisional) {
@@ -338,14 +368,14 @@ final class QueueContext {
 
         Map<String, QueueEntry> active = new LinkedHashMap<>();
         for (QueueEntry entry : current.express) {
-            if (!pendingRemovals.contains(entry.uuid)) active.put(entry.uuid, entry);
+            if (!pendingRemovals.containsKey(entry.uuid)) active.put(entry.uuid, entry);
         }
         for (QueueEntry entry : current.standard) {
-            if (!pendingRemovals.contains(entry.uuid)) active.put(entry.uuid, entry);
+            if (!pendingRemovals.containsKey(entry.uuid)) active.put(entry.uuid, entry);
         }
         for (PendingAdd pending : pendingAdds.values()) {
             String uuid = pending.player.getUniqueId().toString().toLowerCase();
-            if (pendingRemovals.contains(uuid)) continue;
+            if (pendingRemovals.containsKey(uuid)) continue;
             QueueType type = pending.player.getQueueType();
             active.putIfAbsent(uuid, new QueueEntry(uuid, pending.player.getName(), nodeId, type,
                     pending.player.getPriority(), pending.player.getMaxOfflineTime(), System.currentTimeMillis(), active.size() + 1));
@@ -356,16 +386,16 @@ final class QueueContext {
     }
 
     QueuePlayer localDelegate(String uuid) {
-        if (pendingRemovals.contains(uuid)) return null;
+        if (pendingRemovals.containsKey(uuid) && !pendingAdds.containsKey(uuid)) return null;
         return localPlayers.get(uuid);
     }
 
-    Set<String> pendingRemovalIds() { return Set.copyOf(pendingRemovals); }
+    Set<String> pendingRemovalIds() { return Set.copyOf(pendingRemovals.keySet()); }
 
     int pendingOnlineCount() {
         int count = 0;
         for (Map.Entry<String, PendingAdd> entry : pendingAdds.entrySet()) {
-            if (pendingRemovals.contains(entry.getKey())) continue;
+            if (pendingRemovals.containsKey(entry.getKey())) continue;
             var player = entry.getValue().player.getPlayer();
             if (player != null && player.isConnected()) count++;
         }
@@ -387,6 +417,7 @@ final class QueueContext {
     void loggerError(String message, Throwable error) { logger.error("[FiestaGlobalQueue] " + message, error); }
     void loggerInfo(String message) { logger.info("[FiestaGlobalQueue] " + message); }
 
+    private record Mutation(String uuid, PendingAdd add, long sequence) {}
     private record PendingAdd(QueuePlayer player, Integer position, long sequence) {}
 
     static final class QueueEntry {

@@ -121,6 +121,7 @@ public final class CoordinatorClientSmoke {
                     default -> defaultValue(method.getReturnType());
                 });
         holder.addPlayer(local);
+        awaitSync(context, id);
         List<QueuePlayer> localQueue = holder.getAllStandardPlayers();
         if (localQueue.size() != 1 || !(localQueue.get(0) instanceof QueuePlayerImpl)) {
             throw new AssertionError("holder did not preserve AJQueue's QueuePlayerImpl concrete type");
@@ -165,6 +166,7 @@ public final class CoordinatorClientSmoke {
                     default -> defaultValue(method.getReturnType());
                 });
         holder.addPlayer(secondLocal, 0);
+        awaitSync(context, secondId);
         List<QueuePlayer> reordered = holder.getAllStandardPlayers();
         if (reordered.size() != 2 || reordered.get(1) != wrapped || wrapped.lastPosition != 1 ||
                 holder.getPosition(wrapped) != 2) {
@@ -172,6 +174,8 @@ public final class CoordinatorClientSmoke {
         }
         holder.removePlayer(wrapped);
         holder.removePlayer(holder.findPlayer(secondId));
+        awaitSync(context, id);
+        awaitSync(context, secondId);
         if (holder.getTotalQueueSize() != 0) throw new AssertionError("holder failed to remove completed entries");
 
         UUID removedId = UUID.fromString("50000000-0000-0000-0000-000000000003");
@@ -196,6 +200,7 @@ public final class CoordinatorClientSmoke {
                     default -> defaultValue(method.getReturnType());
                 });
         holder.addPlayer(removedLocal);
+        awaitSync(context, removedId);
         context.recordLogin(removedId);
         QueuePlayer removed = holder.findPlayer(removedId);
         if (removed == null) throw new AssertionError("new queue entry was missing before its delayed transfer");
@@ -212,6 +217,7 @@ public final class CoordinatorClientSmoke {
                 "name", "RemoteHead", "type", "standard", "priority", 0, "maxOfflineSeconds", 0));
         context.refresh();
         holder.addPlayer(removedLocal);
+        awaitSync(context, removedId);
         QueuePlayer waiting = holder.findPlayer(removedId);
         for (int i = 0; i < 20; i++) {
             // AJQueue increments this before every call to connect.
@@ -248,6 +254,12 @@ public final class CoordinatorClientSmoke {
         if (sends.get() != 2) throw new AssertionError("a coordinator outage allowed a queue admission");
         unavailableContext.close();
         System.out.println("Java HMAC client, shared FIFO, stable AJQueue wrappers, login grace, duplicate suppression and cancellation, fail-closed outage handling, and guarded admission passed.");
+    }
+
+    private static void awaitSync(QueueContext context, UUID id) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!context.isSynchronized(id) && System.nanoTime() < deadline) Thread.sleep(10);
+        if (!context.isSynchronized(id)) throw new AssertionError("queue update did not synchronize");
     }
 
     private static Object defaultValue(Class<?> type) {

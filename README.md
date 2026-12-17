@@ -18,6 +18,8 @@ forward. Keep the listener private; do not open its port to the internet.
   three-second login grace; players who have already waited are sent normally.
 - Runs coordinator admission claims off AJQueue's callback thread so a slow
   coordinator does not pause its waiting-room updates.
+- Writes queue arrivals and departures in order on a background worker, so
+  slow coordinator responses do not block proxy callbacks.
 - Suppresses repeat handoffs for ten seconds while a transfer settles, then
   allows AJQueue to retry if the player remains queued.
 - Stores queue-only PvP events separately from the main server's player data.

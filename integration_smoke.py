@@ -30,6 +30,18 @@ class DelayedClaimHandler(Handler):
         super().do_POST()
 
 
+class DelayedMutationHandler(Handler):
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            request = json.loads(self.rfile.peek(length)[:length])
+        except (ValueError, TypeError):
+            request = {}
+        if isinstance(request, dict) and request.get("action") in ("enqueue", "remove"):
+            time.sleep(0.8)
+        super().do_POST()
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fiesta-gq-smoke-") as temp:
         Handler.coordinator = QueueCoordinator(Path(temp) / "queue.db", {"oracle", "luna"})
@@ -53,6 +65,26 @@ def main() -> None:
             ], check=False, text=True, capture_output=True, timeout=45)
             if result.returncode != 0:
                 raise RuntimeError("Java integration smoke failed:\n" + result.stdout + result.stderr)
+            print(result.stdout.strip())
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+
+        DelayedMutationHandler.coordinator = QueueCoordinator(Path(temp) / "callbacks.db", {"oracle"})
+        DelayedMutationHandler.authenticator = RequestAuthenticator({"oracle": bytes.fromhex(ORACLE_KEY)})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), DelayedMutationHandler)
+        server.daemon_threads = True
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = subprocess.run([
+                "java", "-cp", classpath,
+                "org.fiestasmp.globalqueue.QueueCallbackSmoke",
+                f"http://127.0.0.1:{server.server_address[1]}/v1/queue", ORACLE_KEY,
+            ], check=False, text=True, capture_output=True, timeout=30)
+            if result.returncode != 0:
+                raise RuntimeError("Queue callback smoke failed:\n" + result.stdout + result.stderr)
             print(result.stdout.strip())
         finally:
             server.shutdown()

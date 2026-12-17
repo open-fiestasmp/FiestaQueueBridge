@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move queue arrival and removal writes off proxy callbacks. Preserve their
+  order across reconnects and reject invalid entries without blocking the queue.
 - Document a dedicated SSH connection for remote queue coordination.
 - Exercise repeated queue handoffs with a protocol client in the isolated
   capacity test.
