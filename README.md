@@ -81,6 +81,21 @@ VELOCITY_API="$VELOCITY_API" AJQUEUE_API="$AJQUEUE_API" python3 integration_smok
 ```
 
 The integration smoke test uses those environment variables for its classpath.
+
+For a loopback-only capacity and reconnect test, install Node.js dependencies
+and point the test at the built plugin JAR.
+
+```sh
+npm ci --prefix tests/capacity
+export QUEUE_PLUGIN_JAR="$PWD/build/FiestaGlobalQueue.jar"
+python3 tests/capacity/check.py
+FIESTA_TEST_DELAY_MS=250 python3 tests/capacity/check.py --readmission
+```
+
+The readmission test reconnects the same test account three times while the
+mock game alternates between full and available. The delay simulates a slow
+coordinator. Both tests start disposable loopback services and clean them up
+on exit. The test uses the `minecraft-protocol` package in `tests/capacity`.
 Keep the API JARs out of Git unless their owners permit redistribution.
 
 ## Setup

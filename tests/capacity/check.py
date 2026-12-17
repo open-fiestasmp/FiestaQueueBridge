@@ -44,6 +44,8 @@ def wait_for(path, pattern, processes, timeout):
 
 
 def main():
+    readmission = "--readmission" in sys.argv
+    delay_ms = int(os.environ.get("FIESTA_TEST_DELAY_MS", "0"))
     velocity = required_jar("VELOCITY_API")
     ajqueue = required_jar("AJQUEUE_API")
     plugin = required_jar("QUEUE_PLUGIN_JAR", ROOT / "build/FiestaGlobalQueue.jar")
@@ -65,9 +67,10 @@ def main():
             for sock in sockets:
                 sock.close()
         config = {"queue": queue_port, "fiesta": game_port, "backendMax": 20,
-                  "count": str(root / "count"), "returnToQueue": str(root / "return-to-queue")}
+                  "count": str(root / "count"), "returnToQueue": str(root / "return-to-queue"),
+                  "reconnect": readmission}
         (root / "config.json").write_text(json.dumps(config))
-        (root / "count").write_text("6")
+        (root / "count").write_text("20" if readmission else "6")
         with zipfile.ZipFile(velocity) as jar:
             settings = jar.read("default-velocity.toml").decode()
         settings = settings.replace('bind = "0.0.0.0:25565"', f'bind = "127.0.0.1:{proxy_port}"')
@@ -89,13 +92,16 @@ def main():
             updater = jar.read("updater-config.yml")
         for key, value in {
             "queue-servers": "['queue:fiesta']",
-            "manual-max-players": "['fiesta:6']",
+            "manual-max-players": "['fiesta:20']" if readmission else "['fiesta:6']",
             "server-groups": "[]",
             "balancer-types": "[]",
             "queue-holder": "fiesta-global",
             "wait-to-load-servers": "true",
             "wait-to-load-servers-delay": "8000",
             "enable-updater": "false",
+            "queue-server-delay": "0",
+            "remove-player-on-server-switch": "false",
+            "skip-queue-server-if-possible": "true",
         }.items():
             settings = replace_setting(settings, key, value)
         (proxy / "plugins/ajqueue/config.yml").write_text(settings)
@@ -108,12 +114,14 @@ def main():
         key_file.chmod(0o600)
         properties = proxy / "plugins/fiesta-global-queue/global-queue.properties"
         properties.write_text(f"nodeId=oracle\ncoordinatorUrl=http://127.0.0.1:{coordinator_port}/v1/queue\n"
-                              f"hmacKeyHex={key}\nrequestTimeoutMillis=2000\npollIntervalMillis=500\ntransferDelayMillis=1000\n")
+                              f"hmacKeyHex={key}\nrequestTimeoutMillis=4000\npollIntervalMillis={2000 if readmission else 500}\n"
+                              f"transferDelayMillis={3000 if readmission else 1000}\n")
         properties.chmod(0o600)
         env = os.environ | {
             "FIESTA_GQ_PORT": str(coordinator_port), "FIESTA_GQ_DB": str(root / "queue.db"),
             "FIESTA_GQ_KEYS_DIR": str(keys), "FIESTA_GQ_NODES": "oracle",
             "FIESTA_GQ_EVENT_NODES": "", "FIESTA_GQ_STATS_EXPORT": "", "PYTHONDONTWRITEBYTECODE": "1",
+            "FIESTA_TEST_DELAY_MS": str(delay_ms),
         }
         processes = []
         logs = []
@@ -126,7 +134,8 @@ def main():
             processes.append(process)
 
         try:
-            start("coordinator", [sys.executable, str(ROOT / "coordinator.py")])
+            coordinator = HERE / "delayed_coordinator.py" if delay_ms else ROOT / "coordinator.py"
+            start("coordinator", [sys.executable, str(coordinator)])
             wait_for(root / "coordinator.log", "listening", processes, 10)
             start("mock", ["node", str(HERE / "mock.js"), str(root / "config.json")])
             wait_for(root / "mock.log", "MOCK_READY fiesta", processes, 15)
@@ -134,7 +143,22 @@ def main():
                             "-jar", "velocity.jar"], proxy)
             wait_for(root / "proxy.log", "Done (", processes, 45)
             wait_for(root / "proxy.log", "Activated the shared holder", processes, 20)
-            start("client", ["node", str(HERE / "client.js"), str(proxy_port)])
+            start("client", ["node", str(HERE / "client.js"), str(proxy_port)] + ([str(root / "return-to-queue")] if readmission else []))
+            if readmission:
+                wait_for(root / "client.log", "CLIENT_QUEUE 1", processes, 25)
+                time.sleep(2)
+                (root / "count").write_text("19")
+                for visit in range(1, 4):
+                    wait_for(root / "client.log", f"CLIENT_GAME {visit}", processes, 35)
+                    if visit < 3:
+                        time.sleep(1)
+                        (root / "count").write_text("20")
+                        (root / "return-to-queue").touch()
+                        wait_for(root / "client.log", f"CLIENT_QUEUE {visit + 1}", processes, 20)
+                        time.sleep(3)
+                        (root / "count").write_text("19")
+                print("PASS: three game admissions after returning to a full queue")
+                return
             wait_for(root / "mock.log", "BACKEND_JOIN queue", processes, 20)
             wait_for(root / "client.log", "CLIENT_QUEUE", processes, 20)
             time.sleep(5)

@@ -37,7 +37,7 @@ for (const name of ['queue', 'fiesta']) {
       enableRespawnScreen: true, isDebug: false, isFlat: true
     })
     client.write('position', { x: name === 'queue' ? 1 : 2, y: 100, z: 0, yaw: 0, pitch: 0, flags: 0 })
-    if (name === 'fiesta' && !returnedToQueue) {
+    if (name === 'fiesta' && !config.reconnect && !returnedToQueue) {
       const watch = setInterval(() => {
         if (!fs.existsSync(config.returnToQueue)) return
         clearInterval(watch)
