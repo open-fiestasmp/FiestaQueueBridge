@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -49,7 +50,7 @@ class QueueCoordinator:
         self.stats_export_path = Path(stats_export_path) if stats_export_path else None
         self.lease_ms = lease_ms
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._export_lock = threading.Lock()
         self._initialize()
 
     @contextmanager
@@ -167,40 +168,45 @@ class QueueCoordinator:
                         (killer,),
                     )
             db.commit()
-        if inserted and self.stats_export_path:
+        if self.stats_export_path:
             self._write_stats_export()
         return {"ok": True, "recorded": inserted, "duplicate": not inserted}
 
     def _write_stats_export(self) -> None:
         if not self.stats_export_path:
             return
-        with self._connect() as db:
-            rows = db.execute("SELECT uuid,kills,deaths FROM queue_pvp_stats ORDER BY uuid").fetchall()
-        payload = {
-            "version": 1,
-            "players": {
-                row["uuid"]: {"kills": int(row["kills"]), "deaths": int(row["deaths"])}
-                for row in rows
-            },
-        }
-        target = self.stats_export_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(target.name + ".tmp")
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        with open(temporary, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o640)
-        os.replace(temporary, target)
-        try:
+        # Read after acquiring the lock so an older snapshot cannot replace a newer one.
+        with self._export_lock:
+            with self._connect() as db:
+                rows = db.execute("SELECT uuid,kills,deaths FROM queue_pvp_stats ORDER BY uuid").fetchall()
+            payload = {
+                "version": 1,
+                "players": {
+                    row["uuid"]: {"kills": int(row["kills"]), "deaths": int(row["deaths"])}
+                    for row in rows
+                },
+            }
+            target = self.stats_export_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            fd, temporary = tempfile.mkstemp(prefix=target.name + ".", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded)
+                    os.fchmod(stream.fileno(), 0o640)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
             directory_fd = os.open(target.parent, os.O_RDONLY)
             try:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-        except OSError:
-            pass
 
     def _heartbeat(self, node: str, now: int) -> dict[str, Any]:
         with self._connect() as db:
