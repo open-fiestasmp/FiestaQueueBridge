@@ -64,7 +64,8 @@ def main():
         finally:
             for sock in sockets:
                 sock.close()
-        config = {"queue": queue_port, "fiesta": game_port, "backendMax": 20, "count": str(root / "count")}
+        config = {"queue": queue_port, "fiesta": game_port, "backendMax": 20,
+                  "count": str(root / "count"), "returnToQueue": str(root / "return-to-queue")}
         (root / "config.json").write_text(json.dumps(config))
         (root / "count").write_text("6")
         with zipfile.ZipFile(velocity) as jar:
@@ -135,12 +136,21 @@ def main():
             wait_for(root / "proxy.log", "Activated the shared holder", processes, 20)
             start("client", ["node", str(HERE / "client.js"), str(proxy_port)])
             wait_for(root / "mock.log", "BACKEND_JOIN queue", processes, 20)
+            wait_for(root / "client.log", "CLIENT_QUEUE", processes, 20)
             time.sleep(5)
-            if "BACKEND_JOIN fiesta" in (root / "mock.log").read_text():
+            if "CLIENT_GAME" in (root / "client.log").read_text():
                 raise AssertionError("Player was transferred while the backend had six players")
             (root / "count").write_text("5")
-            wait_for(root / "mock.log", "BACKEND_JOIN fiesta", processes, 25)
-            print("PASS: held at six, transferred when a slot opened")
+            wait_for(root / "client.log", "CLIENT_GAME 1", processes, 25)
+            (root / "count").write_text("6")
+            (root / "return-to-queue").touch()
+            wait_for(root / "client.log", "CLIENT_QUEUE 2", processes, 20)
+            time.sleep(5)
+            if "CLIENT_GAME 2" in (root / "client.log").read_text():
+                raise AssertionError("Returning player was transferred while the backend had six players")
+            (root / "count").write_text("5")
+            wait_for(root / "client.log", "CLIENT_GAME 2", processes, 25)
+            print("PASS: client entered the game twice, waiting at capacity on both admissions")
         except Exception:
             for name in ("mock", "client", "proxy", "coordinator"):
                 path = root / f"{name}.log"

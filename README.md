@@ -91,10 +91,11 @@ MIT. Velocity and AJQueue remain separate projects with their own licenses.
 ## Capacity regression test
 
 The loopback test starts Velocity, AJQueue, the shared coordinator and two
-mock Minecraft backends. It checks that a player stays in the waiting backend
-at six players and moves to the game after a slot opens. The mock advertises a
-backend maximum of 20, so the test also catches a stale AJQueue manual limit.
-It does not connect to a live server.
+mock Minecraft backends. A protocol client enters the waiting backend, moves
+to the game when a slot opens, then repeats the handoff. The test checks the
+client receives a position packet from each backend. The mock advertises a
+backend maximum of 20 and the test configures a limit of six. It does not
+connect to a live server.
 
 Build the plugin as described above, then run
 
