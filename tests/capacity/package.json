@@ -1,0 +1,8 @@
+{
+  "name": "fiesta-queue-capacity-test",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "minecraft-protocol": "1.66.2"
+  }
+}

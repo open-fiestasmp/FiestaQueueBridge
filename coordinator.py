@@ -6,10 +6,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -49,7 +51,7 @@ class QueueCoordinator:
         self.stats_export_path = Path(stats_export_path) if stats_export_path else None
         self.lease_ms = lease_ms
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._export_lock = threading.Lock()
         self._initialize()
 
     @contextmanager
@@ -72,6 +74,12 @@ class QueueCoordinator:
                 CREATE TABLE IF NOT EXISTS nodes (
                     node TEXT PRIMARY KEY,
                     last_seen_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS backend_health (
+                    node TEXT PRIMARY KEY,
+                    tps REAL NOT NULL,
+                    mspt REAL NOT NULL,
+                    observed_ms INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS queue_entries (
                     queue_name TEXT NOT NULL,
@@ -117,7 +125,7 @@ class QueueCoordinator:
         if action == "heartbeat":
             return self._heartbeat(node, now)
         if action == "refresh":
-            return self._refresh(node, now)
+            return self._refresh(node, request, now)
         if action == "reset-node":
             return self._reset_node(node)
         if action == "snapshot":
@@ -167,40 +175,45 @@ class QueueCoordinator:
                         (killer,),
                     )
             db.commit()
-        if inserted and self.stats_export_path:
+        if self.stats_export_path:
             self._write_stats_export()
         return {"ok": True, "recorded": inserted, "duplicate": not inserted}
 
     def _write_stats_export(self) -> None:
         if not self.stats_export_path:
             return
-        with self._connect() as db:
-            rows = db.execute("SELECT uuid,kills,deaths FROM queue_pvp_stats ORDER BY uuid").fetchall()
-        payload = {
-            "version": 1,
-            "players": {
-                row["uuid"]: {"kills": int(row["kills"]), "deaths": int(row["deaths"])}
-                for row in rows
-            },
-        }
-        target = self.stats_export_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(target.name + ".tmp")
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        with open(temporary, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o640)
-        os.replace(temporary, target)
-        try:
+        # Read after acquiring the lock so an older snapshot cannot replace a newer one.
+        with self._export_lock:
+            with self._connect() as db:
+                rows = db.execute("SELECT uuid,kills,deaths FROM queue_pvp_stats ORDER BY uuid").fetchall()
+            payload = {
+                "version": 1,
+                "players": {
+                    row["uuid"]: {"kills": int(row["kills"]), "deaths": int(row["deaths"])}
+                    for row in rows
+                },
+            }
+            target = self.stats_export_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            fd, temporary = tempfile.mkstemp(prefix=target.name + ".", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded)
+                    os.fchmod(stream.fileno(), 0o640)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
             directory_fd = os.open(target.parent, os.O_RDONLY)
             try:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-        except OSError:
-            pass
 
     def _heartbeat(self, node: str, now: int) -> dict[str, Any]:
         with self._connect() as db:
@@ -217,10 +230,20 @@ class QueueCoordinator:
             (node, now),
         )
 
-    def _refresh(self, node: str, now: int) -> dict[str, Any]:
+    def _refresh(self, node: str, request: dict[str, Any], now: int) -> dict[str, Any]:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._write_heartbeat(db, node, now)
+            health = request.get("backendHealth")
+            tps, mspt, age = (health.get(key) for key in ("tps", "mspt", "ageMs")) if isinstance(health, dict) else (None, None, None)
+            if (type(tps) in (int, float) and type(mspt) in (int, float) and type(age) is int
+                    and 0 <= tps <= 20.1 and 0 <= mspt <= 100_000 and 0 <= age < 8000
+                    and math.isfinite(tps) and math.isfinite(mspt)):
+                db.execute("INSERT INTO backend_health VALUES(?,?,?,?) ON CONFLICT(node) DO UPDATE SET "
+                           "tps=excluded.tps,mspt=excluded.mspt,observed_ms=excluded.observed_ms",
+                           (node, tps, mspt, now - age))
+            else:
+                db.execute("DELETE FROM backend_health WHERE node=?", (node,))
             snapshot = self._snapshot_from_db(db, now)
             db.commit()
         return snapshot
@@ -233,6 +256,7 @@ class QueueCoordinator:
                 "SELECT DISTINCT queue_name,queue_type FROM queue_entries WHERE node=?", (node,)
             ).fetchall()
             db.execute("DELETE FROM queue_entries WHERE node=?", (node,))
+            db.execute("DELETE FROM backend_health WHERE node=?", (node,))
             for group in affected:
                 remaining = [row["uuid"] for row in db.execute(
                     "SELECT uuid FROM queue_entries WHERE queue_name=? AND queue_type=? ORDER BY position,enqueued_ms,uuid",
@@ -277,8 +301,12 @@ class QueueCoordinator:
             queues[queue_type] = [self._entry(row, i + 1) for i, row in enumerate(rows)]
         nodes = {row["node"]: int(row["last_seen_ms"]) for row in db.execute("SELECT node,last_seen_ms FROM nodes")}
         healthy = all(now - nodes.get(node, 0) <= self.lease_ms for node in self.expected_nodes)
+        health = db.execute("SELECT tps,mspt,observed_ms FROM backend_health ORDER BY observed_ms DESC LIMIT 1").fetchone()
+        backend_health = None
+        if health and 0 <= now - health["observed_ms"] < 8000:
+            backend_health = {"tps": health["tps"], "mspt": health["mspt"], "ageMs": now - health["observed_ms"]}
         return {"ok": True, "healthy": healthy, "leaseMs": self.lease_ms,
-                "nodes": nodes, "queues": queues, "serverTimeMs": now}
+                "nodes": nodes, "queues": queues, "serverTimeMs": now, "backendHealth": backend_health}
 
     @staticmethod
     def _checked_entry(request: dict[str, Any]) -> tuple[str, str, str, int, int, int | None]:

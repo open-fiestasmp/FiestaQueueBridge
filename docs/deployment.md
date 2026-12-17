@@ -27,10 +27,27 @@ group or other users can read.
 
 ## Remote edge tunnel
 
-For a remote proxy, forward its local `127.0.0.1:25568` to the coordinator's
-`127.0.0.1:25568` over SSH. Restrict the SSH account with `PermitOpen` to that
-single address and port. Do not expose the coordinator's HTTP listener through
-the host firewall or a public proxy.
+For a remote proxy, forward a local loopback port to the coordinator's
+`127.0.0.1:25568` over SSH. Use a separate SSH connection for queue coordination
+when gameplay and control traffic share a tunnel. A stalled gameplay connection
+can otherwise delay heartbeats and prevent admissions.
+
+For example, run this as a supervised user service on the remote edge
+
+```sh
+ssh -F /dev/null -N -i /path/to/tunnel-key \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/path/to/known_hosts -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
+  -L 127.0.0.1:25570:127.0.0.1:25568 -p 22 tunnel-user@coordinator-host
+```
+
+Point the edge's `coordinatorUrl` at `http://127.0.0.1:25570/v1/queue`.
+Restrict the SSH account with `PermitOpen` to the coordinator's loopback
+address and port, plus any separately required backend destinations. Keep the
+coordinator HTTP listener private. Verify signed snapshots and fresh edge
+heartbeats before retiring the previous forward. Keep the previous edge
+configuration available for rollback.
 
 ## Velocity edge
 

@@ -1,10 +1,14 @@
 import hashlib
 import hmac
+import json
+import os
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from coordinator import QueueCoordinator, QueueError, RequestAuthenticator
 
@@ -62,6 +66,25 @@ class QueueCoordinatorTest(unittest.TestCase):
 
         self.coordinator.dispatch("luna", {"action": "remove", "uuid": a}, self.now + 3)
         self.assertTrue(self.coordinator.dispatch("oracle", {"action": "claim", "uuid": b}, self.now + 4)["claimed"])
+
+    def test_backend_health_is_shared_and_expires(self):
+        sample = {"tps": 20, "mspt": 12.5, "ageMs": 300}
+        self.coordinator.dispatch("oracle", {"action": "refresh", "backendHealth": sample}, self.now)
+        snapshot = self.coordinator.dispatch("luna", {"action": "refresh"}, self.now + 100)
+        self.assertEqual({"tps": 20, "mspt": 12.5, "ageMs": 400}, snapshot["backendHealth"])
+        self.assertIsNone(self.coordinator.dispatch("luna", {"action": "snapshot"}, self.now + 7700)["backendHealth"])
+        snapshot = self.coordinator.dispatch("luna", {"action": "refresh", "backendHealth": {
+            "tps": 18, "mspt": 60, "ageMs": 0
+        }}, self.now + 500)
+        self.assertEqual({"tps": 18, "mspt": 60, "ageMs": 0}, snapshot["backendHealth"])
+        for invalid in ({"tps": float("nan"), "mspt": 1, "ageMs": 0},
+                        {"tps": 20, "mspt": -1, "ageMs": 0},
+                        {"tps": 20, "mspt": 1, "ageMs": 8000}, None):
+            result = self.coordinator.dispatch("oracle", {"action": "refresh", "backendHealth": invalid}, self.now + 1)
+            self.assertIsNone(result["backendHealth"])
+        self.coordinator.dispatch("oracle", {"action": "reset-node"}, self.now + 501)
+        self.coordinator.dispatch("luna", {"action": "reset-node"}, self.now + 502)
+        self.assertIsNone(self.coordinator.dispatch("oracle", {"action": "snapshot"}, self.now + 503)["backendHealth"])
 
     def test_claim_uses_oldest_head_across_express_and_standard(self):
         standard = "00000000-0000-0000-0000-000000000011"
@@ -172,6 +195,64 @@ class QueueCoordinatorTest(unittest.TestCase):
         )
         restarted.dispatch("oracle-queue", event, self.now + 3)
         self.assertEqual(exported, self.export.read_text(encoding="utf-8"))
+
+    def test_concurrent_pvp_exports_preserve_the_latest_snapshot(self):
+        first_replace = threading.Event()
+        second_export = threading.Event()
+        release_replace = threading.Event()
+        real_replace = os.replace
+        write_export = self.coordinator._write_stats_export
+
+        def delayed_replace(source, target):
+            if not first_replace.is_set():
+                first_replace.set()
+                if not release_replace.wait(5):
+                    raise TimeoutError("first export was not released")
+            return real_replace(source, target)
+
+        def observe_export():
+            if first_replace.is_set():
+                second_export.set()
+            return write_export()
+
+        def record(number):
+            return self.coordinator.dispatch("oracle-queue", {
+                "action": "record-pvp-event",
+                "eventId": f"70000000-0000-0000-0000-{number:012d}",
+                "victimUuid": "70000000-0000-0000-0000-000000000100",
+            }, self.now + number)
+
+        with patch("coordinator.os.replace", side_effect=delayed_replace), \
+                patch.object(self.coordinator, "_write_stats_export", side_effect=observe_export), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(record, 1)
+            try:
+                self.assertTrue(first_replace.wait(5))
+                second = pool.submit(record, 2)
+                self.assertTrue(second_export.wait(5))
+            finally:
+                release_replace.set()
+            self.assertTrue(first.result()["recorded"])
+            self.assertTrue(second.result()["recorded"])
+
+        payload = json.loads(self.export.read_text(encoding="utf-8"))
+        self.assertEqual(2, payload["players"]["70000000-0000-0000-0000-000000000100"]["deaths"])
+        self.assertEqual([self.export], list(self.export.parent.iterdir()))
+
+    def test_retry_repairs_export_after_a_committed_event(self):
+        event = {
+            "action": "record-pvp-event",
+            "eventId": "80000000-0000-0000-0000-000000000001",
+            "victimUuid": "80000000-0000-0000-0000-000000000002",
+        }
+        with patch("coordinator.os.replace", side_effect=OSError("disk unavailable")):
+            with self.assertRaises(OSError):
+                self.coordinator.dispatch("oracle-queue", event, self.now + 1)
+        self.assertEqual([self.export], list(self.export.parent.iterdir()))
+        result = self.coordinator.dispatch("oracle-queue", event, self.now + 2)
+        self.assertTrue(result["duplicate"])
+        payload = json.loads(self.export.read_text(encoding="utf-8"))
+        self.assertEqual(1, payload["players"][event["victimUuid"]]["deaths"])
 
     def test_queue_stats_identity_cannot_mutate_shared_queue_or_use_edge_identity(self):
         with self.assertRaises(QueueError) as error:

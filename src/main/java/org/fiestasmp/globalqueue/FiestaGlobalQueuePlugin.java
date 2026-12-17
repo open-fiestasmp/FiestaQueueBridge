@@ -1,20 +1,29 @@
 package org.fiestasmp.globalqueue;
 
 import com.google.inject.Inject;
+import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.PostLoginEvent;
+import com.velocitypowered.api.event.connection.PluginMessageEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
+import com.velocitypowered.api.event.proxy.ProxyPingEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
+import com.velocitypowered.api.proxy.server.ServerPing;
 import org.slf4j.Logger;
 import us.ajg0702.queue.api.AjQueueAPI;
+import us.ajg0702.queue.api.events.BuildServersEvent;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -26,6 +35,7 @@ public final class FiestaGlobalQueuePlugin {
     private final Logger logger;
     private final Path dataDirectory;
     private final AtomicBoolean registered = new AtomicBoolean();
+    private final BackendHealth backendHealth = new BackendHealth();
     private ScheduledExecutorService worker;
     private QueueContext context;
 
@@ -55,7 +65,7 @@ public final class FiestaGlobalQueuePlugin {
             try (var input = Files.newInputStream(configFile)) {
                 config.load(input);
             }
-            context = QueueContext.create(config, logger);
+            context = QueueContext.create(config, logger, backendHealth);
             GlobalQueueHolder.setContext(context);
             worker = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread thread = new Thread(r, "fiesta-global-queue");
@@ -77,6 +87,14 @@ public final class FiestaGlobalQueuePlugin {
         if (registered.get() || AjQueueAPI.getInstance() == null) return;
         try {
             AjQueueAPI.getQueueHolderRegistry().register("fiesta-global", GlobalQueueHolder.class);
+            AjQueueAPI.getInstance().listen(BuildServersEvent.class, event -> {
+                for (var server : event.getServers()) {
+                    if ("fiesta".equalsIgnoreCase(server.getName()) && !(server instanceof LatencyAwareServer)) {
+                        event.addServer(new LatencyAwareServer(server, backendHealth));
+                        logger.info("[FiestaGlobalQueue] Enabled health-aware admission for the Fiesta backend.");
+                    }
+                }
+            });
             if (registered.compareAndSet(false, true)) {
                 logger.info("[FiestaGlobalQueue] Registered AJQueue holder; allow AJQueue's configured server-load delay before creating queue servers.");
             }
@@ -100,6 +118,11 @@ public final class FiestaGlobalQueuePlugin {
     }
 
     @Subscribe
+    public void onPluginMessage(PluginMessageEvent event) {
+        backendHealth.receive(event);
+    }
+
+    @Subscribe
     public void onPlayerPostLogin(PostLoginEvent event) {
         if (context != null) context.recordLogin(event.getPlayer().getUniqueId());
     }
@@ -107,6 +130,25 @@ public final class FiestaGlobalQueuePlugin {
     @Subscribe
     public void onPlayerDisconnect(DisconnectEvent event) {
         if (context != null) context.forgetLogin(event.getPlayer().getUniqueId());
+    }
+
+    @Subscribe(order = PostOrder.LAST)
+    public void onProxyPing(ProxyPingEvent event) {
+        int inGame = proxy.getServer("fiesta")
+                .map(server -> server.getPlayersConnected().size())
+                .orElse(0);
+        QueueContext.QueueCounts counts = GlobalQueueHolder.displayCounts();
+
+        List<ServerPing.SamplePlayer> sample = new ArrayList<>(3);
+        sample.add(statusLine("Ingame: " + inGame));
+        sample.add(statusLine(counts == null ? "Queue: unavailable" : "Queue: " + counts.total()));
+        sample.add(statusLine(counts == null ? "Priority queue: unavailable" : "Priority queue: " + counts.priority()));
+        event.setPing(event.getPing().asBuilder().samplePlayers(sample).build());
+    }
+
+    private static ServerPing.SamplePlayer statusLine(String text) {
+        UUID id = UUID.nameUUIDFromBytes(text.getBytes(StandardCharsets.UTF_8));
+        return new ServerPing.SamplePlayer(text, id);
     }
 
     @Subscribe
