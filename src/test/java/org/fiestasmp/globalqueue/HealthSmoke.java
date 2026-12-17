@@ -19,7 +19,8 @@ public final class HealthSmoke {
                 (proxy, method, values) -> switch (method.getName()) {
                     case "getHealthStatus" -> ServerHealth.UNHEALTHY;
                     case "isOnline" -> true;
-                    case "getTPS", "getMSPT" -> Optional.empty();
+                    case "getTPS" -> Optional.of(18.0);
+                    case "getMSPT" -> Optional.of(65.0);
                     case "getLastPing" -> Optional.of(ping);
                     default -> null;
                 });

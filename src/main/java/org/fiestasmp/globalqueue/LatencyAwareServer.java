@@ -24,10 +24,7 @@ final class LatencyAwareServer implements AdaptedServer {
     @Override public ServerHealth getHealthStatus() {
         ServerHealth status = delegate.getHealthStatus();
         if (status != ServerHealth.UNHEALTHY || !delegate.isOnline()) return status;
-        var tps = delegate.getTPS();
-        var mspt = delegate.getMSPT();
-        if (health.healthy() && tps.orElse(20.0) >= 19.5 && mspt.orElse(0.0) < 50
-                && delegate.getLastPing().map(ping -> ping.getLatency() > 300).orElse(false)) {
+        if (health.healthy() && delegate.getLastPing().map(ping -> ping.getLatency() > 300).orElse(false)) {
             return ServerHealth.LITTLE_SLOW;
         }
         return status;
