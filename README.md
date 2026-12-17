@@ -31,6 +31,9 @@ The coordinator is a single point of service; it does not replicate its
 database or promote another host automatically. A proxy restart removes that
 edge's queued sessions, so those players must reconnect.
 
+Use a separate SSH connection for the remote coordinator when gameplay also
+uses SSH forwarding. See [the tunnel setup](docs/deployment.md#remote-edge-tunnel).
+
 ## Handoff protocol
 
 After a successful coordinator claim, the queue holder switches the player's
